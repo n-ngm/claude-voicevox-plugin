@@ -1,5 +1,5 @@
 import { spawnSync } from "child_process";
-import { writeFileSync, readFileSync, unlinkSync, statSync } from "fs";
+import { writeFileSync, readFileSync, unlinkSync, statSync, utimesSync } from "fs";
 import { tmpdir, platform } from "os";
 import { join } from "path";
 import { randomUUID } from "crypto";
@@ -29,7 +29,18 @@ function release(token) {
   } catch {}
 }
 
-// Run fn while holding the playback lock; after MAX_WAIT_MS, run it anyway
+// Refresh the lock's mtime so a long batch is not mistaken for a stale lock
+function keepAlive(token) {
+  try {
+    if (readFileSync(LOCK_FILE, "utf8") === token) {
+      const now = new Date();
+      utimesSync(LOCK_FILE, now, now);
+    }
+  } catch {}
+}
+
+// Run fn while holding the playback lock; after MAX_WAIT_MS, run it anyway.
+// fn receives a keepAlive callback to call between items of a long batch.
 export async function withPlayLock(fn) {
   const token = randomUUID();
   const deadline = Date.now() + MAX_WAIT_MS;
@@ -39,7 +50,7 @@ export async function withPlayLock(fn) {
     acquired = tryAcquire(token);
   }
   try {
-    return await fn();
+    return await fn(() => keepAlive(token));
   } finally {
     if (acquired) release(token);
   }

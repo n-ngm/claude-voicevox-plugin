@@ -2,12 +2,12 @@ import { readFileSync, writeFileSync, unlinkSync, existsSync, appendFileSync, st
 import { homedir, tmpdir, platform } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-import { spawnSync } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { randomUUID } from "crypto";
-import { play } from "./play.js";
+import { speakTexts } from "./tts.js";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const VOICEVOX_HOST = "http://localhost:50021";
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
 const DEFAULT_SPEED = 1.3;
 const SPEAKERS_DIR = join(__dirname, "..", "speakers");
 
@@ -16,15 +16,23 @@ function readJson(path) {
   try { return JSON.parse(readFileSync(path, "utf8")); } catch { return null; }
 }
 
-function resolveCurrentSpeaker(cwd) {
+// Project settings take precedence over global settings, key by key
+function resolveSetting(cwd, key, fallback) {
   const paths = [];
   if (cwd) paths.push(join(cwd, ".claude", "settings.voicevox.json"));
   paths.push(join(homedir(), ".claude", "settings.voicevox.json"));
   for (const p of paths) {
-    const speaker = readJson(p)?.voicevox?.current_speaker;
-    if (speaker) return speaker;
+    const value = readJson(p)?.voicevox?.[key];
+    if (value !== undefined && value !== null && value !== "") return value;
   }
-  return "zundamon";
+  return fallback;
+}
+
+// Non-negative integer, or Infinity for "all"; invalid values use the fallback
+function parseLineCount(value, fallback) {
+  if (value === "all") return Infinity;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
 }
 
 function loadSpeakerConfig(name) {
@@ -86,8 +94,8 @@ function extractLastAssistantMessage(transcriptPath) {
           const fullText = block.text?.trim();
           if (!fullText) continue;
           const speakerId = extractSpeakerIdFromText(fullText);
-          const firstLine = removeSpeakerIdLine(fullText).split("\n")[0];
-          if (firstLine) return [firstLine, speakerId];
+          const body = removeSpeakerIdLine(fullText);
+          if (body) return [body, speakerId];
         }
       } catch {}
     }
@@ -150,14 +158,41 @@ function acquirePermissionNotifyLock(sessionId) {
   }
 }
 
-async function processHookMessage(hookEvent, message, lastAssistantMessage, transcriptPath, notifications) {
-  if (hookEvent === "Stop") {
-    // last_assistant_message is always the latest; the transcript may not be flushed yet
-    const latest = lastAssistantMessage?.trim();
-    if (latest) return removeSpeakerIdLine(latest).split("\n")[0];
-    const [transcriptMsg] = extractLastAssistantMessage(transcriptPath);
-    return transcriptMsg ?? notifications.task_complete ?? "タスク完了";
+function firstLine(text) {
+  return text?.split("\n")[0] ?? null;
+}
+
+// Turn a Markdown response into lines worth reading aloud (code blocks are skipped)
+function toSpeechLines(text) {
+  const lines = [];
+  let inCode = false;
+  for (const raw of text.split("\n")) {
+    if (/^\s*(```|~~~)/.test(raw)) { inCode = !inCode; continue; }
+    if (inCode) continue;
+    if (/^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(raw)) continue; // table separator row
+    const line = raw
+      .replace(/^\s*#{1,6}\s+/, "")
+      .replace(/^\s*>\s?/, "")
+      .replace(/^\s*([-*+]|\d+\.)\s+/, "")
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/[*_`~]/g, "")
+      .replace(/\s*\|\s*/g, "、")
+      .replace(/^、|、$/g, "")
+      .trim();
+    if (line) lines.push(line);
   }
+  return lines;
+}
+
+// Full text of the latest response for Stop events
+function resolveStopMessage(lastAssistantMessage, transcriptPath) {
+  // last_assistant_message is always the latest; the transcript may not be flushed yet
+  const latest = lastAssistantMessage?.trim();
+  if (latest) return removeSpeakerIdLine(latest);
+  return extractLastAssistantMessage(transcriptPath)[0];
+}
+
+async function processHookMessage(hookEvent, message, transcriptPath, notifications) {
 
   if (hookEvent === "Notification") {
     if (!message) return notifications.permission_needed ?? "許可が必要";
@@ -172,7 +207,7 @@ async function processHookMessage(hookEvent, message, lastAssistantMessage, tran
     if (message.startsWith("Claude has a question")) return notifications.question ?? "質問がある";
     if (message.startsWith("Claude wants to")) return notifications.permission_needed ?? "許可が必要";
     if (message.startsWith("Claude Code needs your attention")) {
-      const [q] = extractLastAssistantMessage(transcriptPath);
+      const q = firstLine(extractLastAssistantMessage(transcriptPath)[0]);
       return q || (notifications.question ?? "質問がある");
     }
     if (message.startsWith("Claude Code needs your approval")) return notifications.permission_needed ?? "許可が必要";
@@ -182,35 +217,21 @@ async function processHookMessage(hookEvent, message, lastAssistantMessage, tran
   return message || (notifications.default ?? "通知");
 }
 
-async function synthesizeAndPlay(text, speakerId, speed) {
-  const tmpFile = join(tmpdir(), `voicevox.${process.pid}.${randomUUID()}.wav`);
+async function speak(texts, speakerId, speed) {
   try {
-    const queryResp = await fetch(
-      `${VOICEVOX_HOST}/audio_query?text=${encodeURIComponent(text)}&speaker=${speakerId}`,
-      { method: "POST", signal: AbortSignal.timeout(10000) }
-    );
-    if (!queryResp.ok) { process.stderr.write(`VOICEVOX audio_query failed: ${queryResp.status}\n`); return; }
-
-    const query = await queryResp.json();
-    query.speedScale = speed;
-
-    const synthResp = await fetch(`${VOICEVOX_HOST}/synthesis?speaker=${speakerId}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(query),
-      signal: AbortSignal.timeout(30000)
-    });
-    if (!synthResp.ok) { process.stderr.write(`VOICEVOX synthesis failed: ${synthResp.status}\n`); return; }
-
-    writeFileSync(tmpFile, Buffer.from(await synthResp.arrayBuffer()));
-
-    await play(tmpFile);
+    const errors = await speakTexts(texts, speakerId, speed);
+    for (const e of errors) process.stderr.write(`VOICEVOX ${e}\n`);
   } catch (e) {
     const msg = e?.cause?.code === "ECONNREFUSED" ? "Cannot connect to VOICEVOX" : e.message;
     process.stderr.write(`${msg}\n`);
-  } finally {
-    if (existsSync(tmpFile)) unlinkSync(tmpFile);
   }
+}
+
+// Long readings outlive the hook timeout, so hand them to a detached process
+function speakInBackground(texts, speakerId, speed) {
+  const jobFile = join(tmpdir(), `voicevox-job.${process.pid}.${randomUUID()}.json`);
+  writeFileSync(jobFile, JSON.stringify({ texts, speakerId, speed }));
+  spawn(process.execPath, [__filename, "--speak-job", jobFile], { detached: true, stdio: "ignore" }).unref();
 }
 
 function showNotification(title, message) {
@@ -219,6 +240,15 @@ function showNotification(title, message) {
   } else if (spawnSync("which", ["notify-send"], { stdio: "ignore" }).status === 0) {
     spawnSync("notify-send", [title, message], { stdio: "ignore" });
   }
+}
+
+// Background reading started by speakInBackground
+if (process.argv[2] === "--speak-job") {
+  const jobFile = process.argv[3];
+  const job = readJson(jobFile);
+  try { unlinkSync(jobFile); } catch {}
+  if (job) await speak(job.texts, job.speakerId, job.speed);
+  process.exit(0);
 }
 
 // Main
@@ -236,13 +266,11 @@ process.stdin.on("end", async () => {
   if (hookEvent === "Notification" && message?.startsWith("Claude needs your permission")
       && !acquirePermissionNotifyLock(sessionId)) process.exit(0);
 
-  const speakerName = resolveCurrentSpeaker(cwd);
+  const speakerName = resolveSetting(cwd, "current_speaker", "zundamon");
   const config = loadSpeakerConfig(speakerName);
   const notifications = config.notifications ?? {};
 
   let speakerId = getDefaultSpeakerId(config);
-
-  const text = await processHookMessage(hookEvent, message, lastAssistantMessage, transcriptPath, notifications);
 
   // Stop events carry the latest message; other events fall back to the transcript
   const [, transcriptSpeakerId] = hookEvent === "Stop" && lastAssistantMessage
@@ -252,6 +280,33 @@ process.stdin.on("end", async () => {
 
   const title = extractSessionTitle(transcriptPath);
 
-  showNotification(title, text);
-  await synthesizeAndPlay(text, speakerId, DEFAULT_SPEED);
+  if (hookEvent !== "Stop") {
+    const text = await processHookMessage(hookEvent, message, transcriptPath, notifications);
+    showNotification(title, text);
+    await speak([text], speakerId, DEFAULT_SPEED);
+    return;
+  }
+
+  const response = resolveStopMessage(lastAssistantMessage, transcriptPath);
+  if (!response) {
+    const text = notifications.task_complete ?? "タスク完了";
+    showNotification(title, text);
+    await speak([text], speakerId, DEFAULT_SPEED);
+    return;
+  }
+
+  showNotification(title, firstLine(response));
+
+  const notifyLines = parseLineCount(resolveSetting(cwd, "notify_lines", 1), 1);
+  const extraLines = parseLineCount(resolveSetting(cwd, "extra_lines", 0), 0);
+  const lines = toSpeechLines(response);
+  const notifyTexts = lines.slice(0, notifyLines);
+  const extraTexts = lines.slice(notifyTexts.length, notifyTexts.length + extraLines);
+
+  if (extraTexts.length > 0) {
+    // Read both parts in one batch so other audio cannot cut in between
+    speakInBackground([...notifyTexts, ...extraTexts], speakerId, DEFAULT_SPEED);
+  } else {
+    await speak(notifyTexts, speakerId, DEFAULT_SPEED);
+  }
 });

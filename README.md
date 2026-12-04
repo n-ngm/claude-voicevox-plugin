@@ -67,6 +67,33 @@ Set `voicevox.current_speaker` in `settings.voicevox.json`:
 2. `~/.claude/settings.voicevox.json`
 3. Default: `zundamon`
 
+## Reading Configuration
+
+Control how much of each response is read aloud when Claude finishes (`Stop` hook):
+
+```json
+{
+  "voicevox": {
+    "notify_lines": 1,
+    "extra_lines": 0
+  }
+}
+```
+
+- `notify_lines`: number of lines read with the notification (default `1`; `0` disables it)
+- `extra_lines`: number of lines read after those (default `0`; `"all"` reads to the end)
+  - Extra lines are read in a background process, so long responses are not cut off by the hook timeout
+- Lines are counted after removing blank lines and code blocks; Markdown symbols are not read
+- Each key follows the same resolution priority as `current_speaker`
+
+For hands-free use, read the whole response:
+
+```json
+{ "voicevox": { "notify_lines": 0, "extra_lines": "all" } }
+```
+
+Other notifications (permission requests, questions) are always read regardless of these settings.
+
 ## Available Characters
 
 | File | Character |

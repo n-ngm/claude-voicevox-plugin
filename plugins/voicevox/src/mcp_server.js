@@ -5,7 +5,8 @@ import { writeFileSync, unlinkSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { randomUUID } from "crypto";
-import { play, withPlayLock, playFile } from "./play.js";
+import { play } from "./play.js";
+import { synthesize, speakTexts } from "./tts.js";
 
 const VOICEVOX_HOST = "http://localhost:50021";
 
@@ -80,25 +81,6 @@ const TOOLS = [
   }
 ];
 
-async function synthesize(text, speakerId, speed) {
-  const queryResp = await fetch(
-    `${VOICEVOX_HOST}/audio_query?text=${encodeURIComponent(text)}&speaker=${speakerId}`,
-    { method: "POST", signal: AbortSignal.timeout(10000) }
-  );
-  if (!queryResp.ok) return `audio_query failed: ${queryResp.status}`;
-  const query = await queryResp.json();
-  query.speedScale = speed;
-
-  const synthResp = await fetch(`${VOICEVOX_HOST}/synthesis?speaker=${speakerId}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(query),
-    signal: AbortSignal.timeout(30000)
-  });
-  if (!synthResp.ok) return `synthesis failed: ${synthResp.status}`;
-  return Buffer.from(await synthResp.arrayBuffer());
-}
-
 function isConnRefused(e) {
   return e?.cause?.code === "ECONNREFUSED" || e?.message?.includes("ECONNREFUSED");
 }
@@ -142,31 +124,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { texts, speaker_id = 1, speed = 1.3, auto_play = true } = args;
     if (!texts?.length) return text("ok");
 
-    const errors = [];
-    const tmpFiles = [];
-    const run = async () => {
-      let wav = await synthesize(texts[0], speaker_id, speed);
-      for (let i = 0; i < texts.length; i++) {
-        let tmpFile = null;
-        if (typeof wav === "string") {
-          errors.push(`[${i}] Error: ${wav}`);
-        } else {
-          tmpFile = join(tmpdir(), `voicevox.${process.pid}.${randomUUID()}.wav`);
-          tmpFiles.push(tmpFile);
-          writeFileSync(tmpFile, wav);
-        }
-
-        const nextPromise = i + 1 < texts.length ? synthesize(texts[i + 1], speaker_id, speed) : null;
-        if (auto_play && tmpFile) playFile(tmpFile);
-        if (nextPromise) wav = await nextPromise;
-      }
-    };
     try {
-      // Hold the lock for the whole batch so other audio cannot cut in between sentences
-      await (auto_play ? withPlayLock(run) : run());
+      const errors = await speakTexts(texts, speaker_id, speed, auto_play);
       return text(errors.length > 0 ? `partial errors: ${errors.join("; ")}` : "ok");
-    } finally {
-      for (const f of tmpFiles) if (existsSync(f)) unlinkSync(f);
+    } catch (e) {
+      return text(isConnRefused(e) ? "Error: Cannot connect to VOICEVOX Engine" : `Error: ${e.message}`);
     }
   }
 
